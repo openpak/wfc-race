@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"sort"
+	"sync"
 
 	"openpak/wfc-common/common"
 	"openpak/wfc-common/database"
@@ -114,6 +115,8 @@ func (s coreStore) CourseCounts(ctx context.Context) ([]database.MKWCourseCount,
 	return counts, nil
 }
 
+const playerRankingsConcurrency = 8
+
 func (s coreStore) PlayerRankings(ctx context.Context, pids []int64) ([]database.MKWPlayerRankRow, error) {
 	byAcct := map[string][]int64{}
 	for _, pid := range pids {
@@ -136,15 +139,64 @@ func (s coreStore) PlayerRankings(ctx context.Context, pids []int64) ([]database
 	for a := range byAcct {
 		accounts = append(accounts, a)
 	}
+	if len(accounts) == 0 {
+		return []database.MKWPlayerRankRow{}, nil
+	}
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	perCourse := make([][]database.MKWPlayerRankRow, mkwboard.Courses)
+	sem := make(chan struct{}, playerRankingsConcurrency)
+	var (
+		wg       sync.WaitGroup
+		mu       sync.Mutex
+		firstErr error
+	)
+	setErr := func(err error) {
+		mu.Lock()
+		if firstErr == nil {
+			firstErr = err
+			cancel()
+		}
+		mu.Unlock()
+	}
+loop:
+	for course := 0; course < mkwboard.Courses; course++ {
+		select {
+		case <-ctx.Done():
+			setErr(ctx.Err())
+			break loop
+		case sem <- struct{}{}:
+		}
+		wg.Add(1)
+		go func(course int) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			if err := ctx.Err(); err != nil {
+				setErr(err)
+				return
+			}
+			rows, total, err := s.b.OfAccounts(ctx, 0, course, accounts)
+			if err != nil {
+				setErr(err)
+				return
+			}
+			if len(rows) > 0 {
+				courseRows := make([]database.MKWPlayerRankRow, 0, len(rows))
+				for _, r := range rows {
+					courseRows = append(courseRows, database.MKWPlayerRankRow{PID: r.PID, Course: course, Rank: r.Rank, Of: total, Score: r.Score})
+				}
+				perCourse[course] = courseRows
+			}
+		}(course)
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
 	out := []database.MKWPlayerRankRow{}
-	for course := 0; course < mkwboard.Courses && len(accounts) > 0; course++ {
-		rows, total, err := s.b.OfAccounts(ctx, 0, course, accounts)
-		if err != nil {
-			return nil, err
-		}
-		for _, r := range rows {
-			out = append(out, database.MKWPlayerRankRow{PID: r.PID, Course: course, Rank: r.Rank, Of: total, Score: r.Score})
-		}
+	for _, rows := range perCourse {
+		out = append(out, rows...)
 	}
 	sort.SliceStable(out, func(i, j int) bool {
 		if out[i].PID != out[j].PID {

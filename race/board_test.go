@@ -3,6 +3,7 @@ package race
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -95,12 +96,16 @@ func TestReadAPIOverCore(t *testing.T) {
 	if rk.Total != 0 {
 		t.Fatalf("region 5: %+v", rk)
 	}
-	var pr struct{ Items []struct{ Course, Rank, Of int } }
+	var pr struct {
+		Items []struct{ Course, Rank, Of int }
+	}
 	getJSON(t, h, "/api/mkw/v1/players/10/rankings", &pr)
 	if len(pr.Items) != 1 || pr.Items[0].Course != 4 || pr.Items[0].Rank != 2 || pr.Items[0].Of != 2 {
 		t.Fatalf("player %+v", pr)
 	}
-	var cs struct{ Items []struct{ Course, Ranked, Ghosts int } }
+	var cs struct {
+		Items []struct{ Course, Ranked, Ghosts int }
+	}
 	getJSON(t, h, "/api/mkw/v1/courses", &cs)
 	if cs.Items[4].Ranked != 2 || cs.Items[4].Ghosts != 1 || cs.Items[0].Ranked != 0 {
 		t.Fatalf("courses %+v", cs.Items[:5])
@@ -109,5 +114,73 @@ func TestReadAPIOverCore(t *testing.T) {
 	getJSON(t, h, "/api/mkw/v1/tournaments", &tn)
 	if tn.Total != 1 {
 		t.Fatalf("tournaments %+v", tn)
+	}
+}
+
+func TestCorePlayerRankings(t *testing.T) {
+	f := fakeleaderboards.New("k")
+	cli, conn, err := mkwboard.Dial("passthrough:///bufnet", "k", f.Serve(t)...)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { conn.Close() })
+	b := &mkwboard.Board{LB: cli, Links: linkMap{1: acctA, 2: acctB}}
+	ctx := context.Background()
+	for c := 0; c < mkwboard.Courses; c++ {
+		if err := b.Submit(ctx, mkwboard.Time{UserID: 1, PID: 10, Course: c, Score: 90000 + c}); err != nil {
+			t.Fatal(err)
+		}
+		if c%2 == 0 {
+			if err := b.Submit(ctx, mkwboard.Time{UserID: 2, PID: 20, Course: c, Score: 80000 + c}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	// Contest course above 31 must not appear in PlayerRankings.
+	if err := b.Submit(ctx, mkwboard.Time{UserID: 1, PID: 10, Course: 40, Score: 70000}); err != nil {
+		t.Fatal(err)
+	}
+
+	st := coreStore{b: b, arch: fakeArchive{}}
+
+	rows, err := st.PlayerRankings(ctx, []int64{20, 10})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 48 {
+		t.Fatalf("got %d rows, want 48", len(rows))
+	}
+	for c := 0; c < mkwboard.Courses; c++ {
+		r := rows[c]
+		wantRank, wantOf := 1, 1
+		if c%2 == 0 {
+			wantRank, wantOf = 2, 2
+		}
+		if r.PID != 10 || r.Course != c || r.Score != 90000+c || r.Rank != wantRank || r.Of != wantOf {
+			t.Fatalf("rows[%d] = %+v", c, r)
+		}
+	}
+	for i := 0; i < 16; i++ {
+		c := i * 2
+		r := rows[32+i]
+		if r.PID != 20 || r.Course != c || r.Score != 80000+c || r.Rank != 1 || r.Of != 2 {
+			t.Fatalf("rows[%d] = %+v", 32+i, r)
+		}
+	}
+
+	empty, err := st.PlayerRankings(ctx, []int64{990}) // unlinked user 99
+	if err != nil || empty == nil || len(empty) != 0 {
+		t.Fatalf("unlinked = %#v, %v", empty, err)
+	}
+
+	cctx, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := st.PlayerRankings(cctx, []int64{10}); !errors.Is(err, context.Canceled) {
+		t.Fatalf("canceled err = %v, want context.Canceled", err)
+	}
+
+	f.Down = true
+	if _, err := st.PlayerRankings(ctx, []int64{10}); err == nil {
+		t.Fatal("expected error when leaderboards core is down")
 	}
 }

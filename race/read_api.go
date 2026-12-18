@@ -118,7 +118,7 @@ type apiRank struct {
 }
 
 type apiPlayerRank struct {
-	Player string `json:"player"`
+	Player string `json:"player,omitempty"`
 	Course int    `json:"course"`
 	Rank   int    `json:"rank"`
 	Of     int    `json:"of"`
@@ -404,7 +404,11 @@ func (a *readAPI) body(w http.ResponseWriter, r *http.Request) {
 func playerItems(rows []database.MKWPlayerRankRow) []apiPlayerRank {
 	items := make([]apiPlayerRank, 0, len(rows))
 	for _, p := range rows {
-		items = append(items, apiPlayerRank{Player: strconv.FormatInt(p.PID, 10), Course: p.Course, Rank: p.Rank, Of: p.Of,
+		var player string
+		if p.PID > 0 {
+			player = strconv.FormatInt(p.PID, 10)
+		}
+		items = append(items, apiPlayerRank{Player: player, Course: p.Course, Rank: p.Rank, Of: p.Of,
 			TimeMS: p.Score, Time: common.FormatMKWTime(p.Score)})
 	}
 	return items

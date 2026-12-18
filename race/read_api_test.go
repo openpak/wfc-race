@@ -221,3 +221,30 @@ func TestReadAPIStoreDown(t *testing.T) {
 		t.Fatalf("%d %v", rec.Code, m)
 	}
 }
+
+func TestPlayerItemsOmitNonPositivePID(t *testing.T) {
+	items := playerItems([]database.MKWPlayerRankRow{
+		{PID: 0, Course: 1, Rank: 1, Of: 1, Score: 60000},
+		{PID: -5, Course: 2, Rank: 1, Of: 1, Score: 61000},
+		{PID: 1001, Course: 3, Rank: 1, Of: 1, Score: 62000},
+	})
+	if items[0].Player != "" || items[1].Player != "" || items[2].Player != "1001" {
+		t.Fatalf("items = %+v", items)
+	}
+	raw, err := json.Marshal(items)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []map[string]any
+	if err := json.Unmarshal(raw, &got); err != nil {
+		t.Fatal(err)
+	}
+	for _, i := range []int{0, 1} {
+		if v, ok := got[i]["player"]; ok {
+			t.Fatalf("item %d unexpectedly contains player=%v", i, v)
+		}
+	}
+	if got[2]["player"] != "1001" {
+		t.Fatalf("item 2 player = %v, want 1001", got[2]["player"])
+	}
+}
